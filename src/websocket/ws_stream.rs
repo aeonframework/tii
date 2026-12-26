@@ -14,6 +14,21 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(feature = "websocket_client")]
+use std::time::Instant;
+
+// https://www.rfc-editor.org/rfc/rfc6455#section-7.1.1
+// The client should wait `a reasonable amount of time` for the server to close TCP first.
+// Chromium also waits 2 seconds, because some servers never do.
+#[cfg(feature = "websocket_client")]
+const SERVER_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Role {
+  Server,
+  #[cfg(feature = "websocket_client")]
+  Client,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum CloseState {
@@ -30,6 +45,7 @@ enum WriteOutcome {
 
 #[derive(Debug)]
 struct WebSocketGuard {
+  role: Role,
   closed: AtomicBool,
   closing: AtomicBool,
   write_mutex: Mutex<CloseState>,
@@ -48,12 +64,20 @@ impl WebSocketGuard {
     if self.closed.load(SeqCst) || !can_write {
       return Ok(WriteOutcome::Closing);
     }
-    Frame::write_unowned_payload_frame(self.stream.as_stream_write(), opcode, payload)
-      .inspect_err(|e| {
-        self.closed.store(true, SeqCst);
-        error_log!("WebSocketGuard::write_frame error: {}", e);
-      })?;
+    self.write_locked(opcode, payload).inspect_err(|e| {
+      self.closed.store(true, SeqCst);
+      error_log!("WebSocketGuard::write_frame error: {}", e);
+    })?;
     Ok(WriteOutcome::Written)
+  }
+
+  fn write_locked(&self, opcode: Opcode, payload: &[u8]) -> TiiResult<()> {
+    let masking_key = match self.role {
+      Role::Server => None,
+      #[cfg(feature = "websocket_client")]
+      Role::Client => Some(crate::util::random_bytes()?),
+    };
+    Frame::write_unowned_payload_frame(self.stream.as_stream_write(), opcode, payload, masking_key)
   }
 
   fn close(&self, reply: Option<&[u8]>) -> TiiResult<()> {
@@ -72,9 +96,24 @@ impl WebSocketGuard {
       return Ok(());
     }
     if send {
-      Frame::new(Opcode::Close, reply.unwrap_or_default().to_vec())
-        .write_to(self.stream.as_stream_write())
+      self
+        .write_locked(Opcode::Close, reply.unwrap_or_default())
         .inspect_err(|_| self.closed.store(true, SeqCst))?;
+    }
+    #[cfg(feature = "websocket_client")]
+    if reply.is_some() && self.role == Role::Client {
+      drop(state);
+      let stream = self.stream.as_stream_read();
+      let start = Instant::now();
+      let mut discarded = [0; 4096];
+      while let Some(timeout) = SERVER_CLOSE_TIMEOUT.checked_sub(start.elapsed()) {
+        if timeout.is_zero()
+          || stream.set_read_timeout(Some(timeout)).is_err()
+          || !matches!(stream.read(&mut discarded), Ok(1..))
+        {
+          break;
+        }
+      }
     }
     Ok(())
   }
@@ -85,15 +124,23 @@ impl WebSocketGuard {
 #[repr(transparent)]
 pub struct WebsocketSender(Arc<WebSocketGuard>);
 
-/// Creates a new WebSocket receiver sender pair.
+/// Creates a new WebSocket receiver sender pair for the server side of a connection.
 pub fn new_web_socket_stream(
   connection: &dyn ConnectionStream,
 ) -> (WebsocketSender, WebsocketReceiver) {
+  new_pair(connection.new_ref(), Role::Server)
+}
+
+pub(super) fn new_pair(
+  stream: Box<dyn ConnectionStream>,
+  role: Role,
+) -> (WebsocketSender, WebsocketReceiver) {
   let guard = Arc::new(WebSocketGuard {
+    role,
     closed: AtomicBool::new(false),
     closing: AtomicBool::new(false),
     write_mutex: Mutex::new(CloseState::Open),
-    stream: connection.new_ref(),
+    stream,
   });
 
   let sender = WebsocketSender(guard.clone());
@@ -122,7 +169,7 @@ impl WebsocketSender {
     self.0.is_closed()
   }
 
-  /// Sends a message to the client.
+  /// Sends a message to the peer.
   pub fn send(&self, message: WebsocketMessage) -> TiiResult<()> {
     match message {
       WebsocketMessage::Text(txt) => self.text(txt),
@@ -137,22 +184,22 @@ impl WebsocketSender {
     self.0.close(None)
   }
 
-  /// Sends a binary message to the client
+  /// Sends a binary message to the peer
   pub fn binary(&self, message: impl Into<Vec<u8>>) -> TiiResult<()> {
     self.write_frame(Opcode::Binary, &message.into())
   }
 
-  /// Sends a text message to the client
+  /// Sends a text message to the peer
   pub fn text(&self, message: impl ToString) -> TiiResult<()> {
     self.write_frame(Opcode::Text, message.to_string().as_bytes())
   }
 
-  /// Sends a ping to the client.
+  /// Sends a ping to the peer.
   pub fn ping(&self) -> TiiResult<()> {
     self.write_frame(Opcode::Ping, &[])
   }
 
-  /// Sends an empty pong message to the client.
+  /// Sends an empty pong message to the peer.
   pub fn pong(&self) -> TiiResult<()> {
     self.write_frame(Opcode::Pong, &[])
   }
@@ -287,7 +334,8 @@ impl WebsocketReceiver {
         self.state.clear();
         return Ok(None);
       }
-      let frame = Frame::from_stream(as_read).inspect_err(|e| {
+      let expect_mask = self.guard.role == Role::Server;
+      let frame = Frame::from_stream(as_read, expect_mask).inspect_err(|e| {
         self.guard.closed.store(true, SeqCst);
         error_log!("WebsocketReceiver::read_next_frame Frame::from_stream error: {}", e);
       })?;

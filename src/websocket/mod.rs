@@ -9,4 +9,9 @@ pub use message::*;
 mod ws_stream;
 pub use ws_stream::*;
 
+#[cfg(feature = "websocket_client")]
+mod client;
+#[cfg(feature = "websocket_client")]
+pub use client::*;
+
 mod frame;

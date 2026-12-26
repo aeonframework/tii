@@ -296,5 +296,23 @@ docker run --rm \
     wstest -m fuzzingclient -s /config/fuzzingclient.json
 ```
 
+The client (feature `websocket_client`) is tested the other way around.
+See the [server](./config/fuzzingserver.json):
+
+```bash
+mkdir -p reports
+docker run --rm \
+    -v "$PWD/config:/config:ro,z" \
+    -v "$PWD/reports:/reports:z" \
+    --network host \
+    --name fuzzingserver \
+    docker.io/crossbario/autobahn-testsuite \
+    wstest -m fuzzingserver -s /config/fuzzingserver.json
+```
+
+```bash
+cargo run --manifest-path examples/Cargo.toml --bin echo_client
+```
+
 ## Special Thanks
 - [Humphrey](https://github.com/w-henderson/Humphrey)
